@@ -199,6 +199,11 @@
     <div class="cam-note"><span id="camNote" aria-live="polite"></span><button class="link-btn" id="camCancel" hidden>Cancel</button></div>
   </section>
 
+  <section id="awakeRow" hidden>
+    <h2>Winter mode</h2>
+    <button class="btn btn-cam-quiet" id="awakeBtn" disabled>Keep awake 30 min (for uploads)</button>
+  </section>
+
   <footer id="footer">
     <span>Scheduled watering runs every evening.</span>
   </footer>
@@ -230,7 +235,7 @@
   const T = {
     pumpCmd: 'garden/pump/cmd', pumpState: 'garden/pump/state',
     feedCmd: 'garden/nutrient/cmd', feedState: 'garden/nutrient/state',
-    online: 'garden/online', status: 'garden/status',
+    online: 'garden/online', status: 'garden/status', awakeCmd: 'garden/awake/cmd',
     camTrigger: 'garden/camera/trigger', camStatus: 'garden/camera/status', camAdvice: 'garden/camera/advice'
   };
   const RING = 2 * Math.PI * 106;
@@ -328,13 +333,19 @@
     return true;
   }
 
+  // Pump commands are retained and time-stamped: in winter (deep-sleep) mode the
+  // controller only checks in every few minutes. It clears each command after use
+  // and ignores any more than 30 min old.
+  const stamp = () => '@' + Math.floor(Date.now() / 1000);
+  const sendPump = msg => sendRetained(T.pumpCmd, msg + stamp());
+
   // ---------- Actions ----------
   $('dial').addEventListener('click', () => {
     if (s.pump === 'running') {
-      if (send(T.pumpCmd, 'STOP')) { s.pumpPending = Date.now(); render(); }
+      if (sendPump('STOP')) { s.pumpPending = Date.now(); render(); }
     } else {
       const sec = +waterSlider.value;
-      if (send(T.pumpCmd, 'RUN:' + sec)) {
+      if (sendPump('RUN:' + sec)) {
         s.pumpPending = Date.now(); s.pumpEnds = Date.now() + sec * 1000; s.pumpTotal = sec * 1000; render();
       }
     }
@@ -347,6 +358,10 @@
       const sec = +feedSlider.value;
       if (send(T.feedCmd, 'RUN:' + sec)) { s.feedPending = Date.now(); s.feedEnds = Date.now() + sec * 1000; render(); }
     }
+  });
+
+  $('awakeBtn').addEventListener('click', () => {
+    if (sendRetained(T.awakeCmd, 'ON:30')) { s.awakePending = Date.now(); render(); }
   });
 
   $('camCheckBtn').addEventListener('click', () => {
@@ -415,7 +430,11 @@
   function render() {
     const now = Date.now();
     const live = s.conn === 'connected';
-    const deviceUp = live && s.online === 'online';
+    const asleep = s.online === 'asleep';
+    const deviceUp = live && (s.online === 'online' || asleep);
+    const st0 = s.status;
+    const nextWake = st0 && st0.nextWake ? new Date(st0.nextWake * 1000) : null;
+    const hm = d => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
     // Connection pill
     const dot = $('connDot'), txt = $('connText');
@@ -424,6 +443,7 @@
     else if (s.conn === 'error') { dot.classList.add('bad'); txt.textContent = 'Login failed'; }
     else if (s.conn === 'connecting') { dot.classList.add('wait'); txt.textContent = 'Connecting'; }
     else if (s.online === 'online') { dot.classList.add('ok'); txt.textContent = 'Garden online'; }
+    else if (asleep) { dot.classList.add('ok'); txt.textContent = nextWake && nextWake > now ? 'Garden asleep · checks in ' + hm(nextWake) : 'Garden asleep'; }
     else if (s.online === 'offline') { dot.classList.add('bad'); txt.textContent = 'Controller offline'; }
     else { dot.classList.add('wait'); txt.textContent = 'Looking for garden'; }
 
@@ -456,7 +476,12 @@
 
     if (s.pumpPending) {
       const waited = now - s.pumpPending;
-      if (waited > 8000) { note.textContent = 'No reply from the garden. Check the controller is powered and online.'; note.classList.add('warn'); }
+      if (asleep) {
+        note.textContent = 'Queued. The controller is asleep and will pick this up when it checks in' +
+          (nextWake && nextWake > now ? ' at ' + hm(nextWake) : ' (within 5 min)') + '.';
+        if (waited > 12 * 60000) { note.textContent = 'No reply yet. The controller may be out of battery or off WiFi.'; note.classList.add('warn'); }
+      }
+      else if (waited > 8000) { note.textContent = 'No reply from the garden. Check the controller is powered and online.'; note.classList.add('warn'); }
       else note.textContent = 'Sending to the garden';
     } else if (live && s.online === 'offline') {
       note.textContent = 'The controller has dropped off the internet. Buttons return when it reconnects.';
@@ -473,6 +498,22 @@
     fb.classList.toggle('running', feeding);
     if (feeding) fb.textContent = s.feedEnds > now ? 'Stop ' + Math.ceil((s.feedEnds - now) / 1000) + ' s' : 'Stop feed';
     else fb.textContent = s.feedPending && now - s.feedPending < 8000 ? 'Sending' : 'Feed';
+
+    // Keep-awake (for uploads in winter mode)
+    const ab = $('awakeBtn');
+    const awakeRow = $('awakeRow');
+    const sleepMode = asleep || (st0 && st0.sleepEveryS);
+    awakeRow.hidden = !sleepMode;
+    ab.disabled = !live;
+    if (s.online === 'online' && st0 && st0.awakeLeftS > 0) {
+      ab.textContent = 'Awake for ' + Math.ceil(st0.awakeLeftS / 60) + ' more min';
+      if (s.awakePending) s.awakePending = 0;
+    } else if (s.awakePending && now - s.awakePending < 12 * 60000) {
+      ab.textContent = 'Waiting for it to wake…';
+    } else {
+      s.awakePending = 0;
+      ab.textContent = 'Keep awake 30 min (for uploads)';
+    }
 
     // Pots
     const st = s.status;
